@@ -869,8 +869,8 @@ export class Executor {
               // This ensures files are captured in trace spans and execution logs
               this.createStartedBlockWithFilesLog(initBlock, starterOutput, context)
             } else {
-              // API workflow: spread the raw data directly (no wrapping)
-              const starterOutput = { ...this.workflowInput }
+              // API/Trigger workflow: spread the raw data directly (no wrapping or aliasing)
+              const starterOutput: any = { ...this.workflowInput }
 
               context.blockStates.set(initBlock.id, {
                 output: starterOutput,
@@ -1595,6 +1595,8 @@ export class Executor {
           : typeof rawOutput === 'object' && rawOutput !== null
             ? rawOutput
             : { result: rawOutput }
+
+      // Remove provider-specific normalization. Expect payload fields at root already.
 
       // Update the context with the execution result
       // Use virtual block ID for parallel executions
