@@ -1,11 +1,25 @@
 'use client'
 
+import { createContext, useContext } from 'react'
 import { useSession } from '@/lib/auth-client'
 import { SocketProvider } from '@/contexts/socket-context'
 
 interface WorkspaceRootLayoutProps {
   children: React.ReactNode
 }
+
+interface SessionUser {
+  id: string
+  name?: string
+  email?: string
+}
+
+interface SessionContextValue {
+  user?: SessionUser
+}
+
+export const WorkspaceSessionContext = createContext<SessionContextValue>({})
+export const useWorkspaceSession = () => useContext(WorkspaceSessionContext)
 
 export default function WorkspaceRootLayout({ children }: WorkspaceRootLayoutProps) {
   const session = useSession()
@@ -18,5 +32,9 @@ export default function WorkspaceRootLayout({ children }: WorkspaceRootLayoutPro
       }
     : undefined
 
-  return <SocketProvider user={user}>{children}</SocketProvider>
+  return (
+    <WorkspaceSessionContext.Provider value={{ user }}>
+      <SocketProvider user={user}>{children}</SocketProvider>
+    </WorkspaceSessionContext.Provider>
+  )
 }

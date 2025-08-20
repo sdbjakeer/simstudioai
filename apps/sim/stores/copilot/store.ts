@@ -451,6 +451,18 @@ function processWorkflowToolResult(toolCall: any, result: any, get: () => Copilo
   // For build_workflow tool, also extract workflowState if available
   const workflowState = result?.workflowState || result?.data?.workflowState
 
+  // If this is a client-handled tool that will update the diff store itself, skip here
+  if (toolCall.name === 'edit_workflow' || toolCall.name === 'build_workflow') {
+    if (yamlContent) {
+      logger.info(
+        `Skipping CopilotStore diff update for ${toolCall.name} (client tool will handle).`
+      )
+      // Still set preview YAML for user visibility
+      get().setPreviewYaml(yamlContent)
+    }
+    return
+  }
+
   if (yamlContent) {
     logger.info(`Setting preview YAML from ${toolCall.name} tool`, {
       yamlLength: yamlContent.length,
@@ -463,7 +475,8 @@ function processWorkflowToolResult(toolCall: any, result: any, get: () => Copilo
     if (toolCall.name === 'build_workflow' && workflowState) {
       logger.info('Using workflowState directly for build_workflow tool')
       get().updateDiffStoreWithWorkflowState(workflowState, toolCall.name)
-    } else {
+    } else if (toolCall.name !== 'edit_workflow') {
+      // Only update diff store here for non-client-handled tools
       get().updateDiffStore(yamlContent, toolCall.name)
     }
   } else {
@@ -632,6 +645,16 @@ function createToolCall(id: string, name: string, input: any = {}): any {
 
   setToolCallState(toolCall, initialState, { preserveTerminalStates: false })
 
+  // Debug logging for search_documentation
+  if (name === 'search_documentation') {
+    logger.info('DEBUG: search_documentation tool check', {
+      requiresInterrupt,
+      hasToolInRegistry: !!toolRegistry.getTool(name),
+      registryTools: toolRegistry.getToolIds(),
+      willAutoExecute: !requiresInterrupt && !!toolRegistry.getTool(name),
+    })
+  }
+
   // Auto-execute client tools that don't require interrupt
   if (!requiresInterrupt && toolRegistry.getTool(name)) {
     logger.info('Auto-executing client tool:', name, toolCall.id)
@@ -686,6 +709,15 @@ function finalizeToolCall(
 
   if (success) {
     toolCall.result = result
+
+    // Do not override if tool is already in a terminal failure state
+    if (
+      toolCall.state === 'errored' ||
+      toolCall.state === 'rejected' ||
+      toolCall.state === 'background'
+    ) {
+      return
+    }
 
     // For tools with ready_for_review and interrupt tools, check if they're already in a terminal state in the store
     if (toolSupportsReadyForReview(toolCall.name) || toolRequiresInterrupt(toolCall.name)) {
@@ -927,7 +959,18 @@ const sseHandlers: Record<string, SSEHandler> = {
           : result
 
       // NEW LOGIC: Use centralized state management
-      setToolCallState(toolCall, 'success', { result: parsedResult })
+      if (
+        toolCall.state === 'errored' ||
+        toolCall.state === 'rejected' ||
+        toolCall.state === 'background'
+      ) {
+        logger.info('Ignoring success tool_result due to existing terminal state', {
+          toolCallId,
+          state: toolCall.state,
+        })
+      } else {
+        setToolCallState(toolCall, 'success', { result: parsedResult })
+      }
 
       // Check if this is the plan tool and extract todos
       if (toolCall.name === 'plan' && parsedResult?.todoList) {
@@ -1153,6 +1196,23 @@ const sseHandlers: Record<string, SSEHandler> = {
   tool_call: (data, context, get, set) => {
     const toolData = data.data
     if (!toolData) return
+
+    // Ignore partial tool_call deltas; wait for complete payload to avoid executing with empty args
+    if (toolData.partial === true) {
+      logger.info('tool_call partial received, deferring until complete', {
+        toolId: toolData.id,
+        toolName: toolData.name,
+      })
+      return
+    }
+
+    // Debug logging for all tools
+    logger.info('tool_call event received', {
+      toolId: toolData.id,
+      toolName: toolData.name,
+      hasArguments: !!toolData.arguments,
+      isSearchDoc: toolData.name === 'search_documentation',
+    })
 
     // Check if tool call already exists
     const existingToolCall = context.toolCalls.find((tc) => tc.id === toolData.id)
@@ -1506,7 +1566,8 @@ function preserveToolTerminalState(newToolCall: any, existingToolCall: any): any
     !existingToolCall ||
     (existingToolCall.state !== 'accepted' &&
       existingToolCall.state !== 'rejected' &&
-      existingToolCall.state !== 'background')
+      existingToolCall.state !== 'background' &&
+      existingToolCall.state !== 'errored')
   ) {
     return newToolCall
   }
@@ -1523,6 +1584,7 @@ function preserveToolTerminalState(newToolCall: any, existingToolCall: any): any
     ...newToolCall,
     state: existingToolCall.state,
     displayName: existingToolCall.displayName,
+    error: existingToolCall.error ?? newToolCall.error,
   }
 }
 
@@ -1816,6 +1878,7 @@ const COPILOT_AUTH_REQUIRED_MESSAGE =
   '*Authorization failed. An API key must be configured in order to use the copilot. You can configure an API key at [sim.ai](https://sim.ai).*'
 const COPILOT_USAGE_EXCEEDED_MESSAGE =
   '*Usage limit exceeded, please upgrade your plan or top up credits at [sim.ai](https://sim.ai) to continue using the copilot*'
+const COPILOT_RATE_LIMIT_EXCEEDED_MESSAGE = '*Too many requests, please try again later*'
 
 /**
  * Copilot store using the new unified API
@@ -2246,6 +2309,20 @@ export const useCopilotStore = create<CopilotStore>()(
             stream,
             fileAttachments: options.fileAttachments,
             abortSignal: abortController.signal,
+            // In normal mode (prefetch enabled), include userWorkflow for server prefetch
+            ...(get().agentPrefetch
+              ? (() => {
+                  try {
+                    const {
+                      buildUserWorkflowJson,
+                    } = require('@/lib/copilot/tools/client-tools/workflow-helpers')
+                    return { userWorkflow: buildUserWorkflowJson(workflowId) }
+                  } catch (e) {
+                    logger.warn('Failed to build userWorkflow for prefetch; continuing without it')
+                    return {}
+                  }
+                })()
+              : {}),
           })
 
           if (result.success && result.stream) {
@@ -2271,6 +2348,8 @@ export const useCopilotStore = create<CopilotStore>()(
               displayError = COPILOT_AUTH_REQUIRED_MESSAGE
             } else if (result.status === 402) {
               displayError = COPILOT_USAGE_EXCEEDED_MESSAGE
+            } else if (result.status === 429) {
+              displayError = COPILOT_RATE_LIMIT_EXCEEDED_MESSAGE
             }
 
             const errorMessage = createErrorMessage(streamingMessage.id, displayError)
@@ -2648,13 +2727,26 @@ export const useCopilotStore = create<CopilotStore>()(
         const lastMessageWithPreview = messages
           .slice()
           .reverse()
-          .find((msg) =>
-            msg.toolCalls?.some(
-              (tc) =>
-                (tc.name === COPILOT_TOOL_IDS.BUILD_WORKFLOW ||
-                  tc.name === COPILOT_TOOL_IDS.EDIT_WORKFLOW) &&
-                (tc.state === 'ready_for_review' || tc.state === 'completed')
-            )
+          .find(
+            (msg) =>
+              // Check either toolCalls array or contentBlocks for a workflow tool in a terminal-ish state
+              msg.toolCalls?.some(
+                (tc) =>
+                  (tc.name === COPILOT_TOOL_IDS.BUILD_WORKFLOW ||
+                    tc.name === COPILOT_TOOL_IDS.EDIT_WORKFLOW) &&
+                  (tc.state === 'ready_for_review' ||
+                    tc.state === 'completed' ||
+                    tc.state === 'success')
+              ) ||
+              msg.contentBlocks?.some(
+                (block) =>
+                  block.type === 'tool_call' &&
+                  ((block as any).toolCall?.name === COPILOT_TOOL_IDS.BUILD_WORKFLOW ||
+                    (block as any).toolCall?.name === COPILOT_TOOL_IDS.EDIT_WORKFLOW) &&
+                  ((block as any).toolCall?.state === 'ready_for_review' ||
+                    (block as any).toolCall?.state === 'completed' ||
+                    (block as any).toolCall?.state === 'success')
+              )
           )
 
         if (!lastMessageWithPreview) {
@@ -2662,12 +2754,26 @@ export const useCopilotStore = create<CopilotStore>()(
           return
         }
 
-        const lastWorkflowToolCall = lastMessageWithPreview.toolCalls?.find(
-          (tc) =>
-            (tc.name === COPILOT_TOOL_IDS.BUILD_WORKFLOW ||
-              tc.name === COPILOT_TOOL_IDS.EDIT_WORKFLOW) &&
-            (tc.state === 'ready_for_review' || tc.state === 'completed')
-        )
+        const lastWorkflowToolCall =
+          lastMessageWithPreview.toolCalls?.find(
+            (tc) =>
+              (tc.name === COPILOT_TOOL_IDS.BUILD_WORKFLOW ||
+                tc.name === COPILOT_TOOL_IDS.EDIT_WORKFLOW) &&
+              (tc.state === 'ready_for_review' ||
+                tc.state === 'completed' ||
+                tc.state === 'success')
+          ) ??
+          (lastMessageWithPreview.contentBlocks || [])
+            .filter((block: any) => block.type === 'tool_call')
+            .map((block: any) => block.toolCall)
+            .find(
+              (tc: any) =>
+                (tc?.name === COPILOT_TOOL_IDS.BUILD_WORKFLOW ||
+                  tc?.name === COPILOT_TOOL_IDS.EDIT_WORKFLOW) &&
+                (tc?.state === 'ready_for_review' ||
+                  tc?.state === 'completed' ||
+                  tc?.state === 'success')
+            )
 
         if (!lastWorkflowToolCall) {
           logger.error('No workflow tool call found in message')
@@ -3394,10 +3500,11 @@ export const useCopilotStore = create<CopilotStore>()(
 
           // Direct assignment to the diff store for build_workflow
           logger.info('Using direct workflowState assignment for build tool')
+          const prev = useWorkflowDiffStore.getState()
           useWorkflowDiffStore.setState({
             diffWorkflow: workflowState,
             isDiffReady: true,
-            isShowingDiff: false, // Let user decide when to show diff
+            isShowingDiff: prev.isShowingDiff,
           })
 
           // Check diff store state after update

@@ -9,6 +9,7 @@ import type {
   ToolExecutionOptions,
   ToolMetadata,
 } from '@/lib/copilot/tools/types'
+import { createLogger } from '@/lib/logs/console/logger'
 import { executeWorkflowWithFullLogging } from '@/app/workspace/[workspaceId]/w/[workflowId]/lib/workflow-execution-utils'
 import { useExecutionStore } from '@/stores/execution/store'
 import { useWorkflowRegistry } from '@/stores/workflows/registry/store'
@@ -44,7 +45,7 @@ export class RunWorkflowTool extends BaseTool {
         },
         rejected: {
           displayName: 'Skipped workflow execution',
-          icon: 'skip',
+          icon: 'circle-slash',
         },
         errored: {
           displayName: 'Failed to execute workflow',
@@ -101,10 +102,29 @@ export class RunWorkflowTool extends BaseTool {
     toolCall: CopilotToolCall,
     options?: ToolExecutionOptions
   ): Promise<ToolExecuteResult> {
+    const logger = createLogger('RunWorkflowTool')
     try {
-      // Parse parameters from either toolCall.parameters or toolCall.input
+      // Parse parameters from either toolCall.parameters or toolCall.input, support streaming arguments
+      const ext = toolCall as CopilotToolCall & { arguments?: any }
+      if (ext.arguments && !toolCall.parameters && !toolCall.input) {
+        toolCall.input = ext.arguments
+        toolCall.parameters = ext.arguments
+        logger.info('Mapped arguments to input/parameters', {
+          toolCallId: toolCall.id,
+        })
+      }
+
+      options?.onStateChange?.('executing')
+
       const rawParams = toolCall.parameters || toolCall.input || {}
       const params = rawParams as RunWorkflowParams
+
+      logger.info('Starting run_workflow execution', {
+        toolCallId: toolCall.id,
+        hasWorkflowId: !!params.workflowId,
+        hasDescription: !!params.description,
+        hasInput: !!params.workflow_input,
+      })
 
       // Check if workflow is already executing
       const { isExecuting } = useExecutionStore.getState()
@@ -137,18 +157,13 @@ export class RunWorkflowTool extends BaseTool {
       const { setIsExecuting } = useExecutionStore.getState()
       setIsExecuting(true)
 
-      // Note: toolCall.state is already set to 'executing' by clientAcceptTool
-
       // Capture the execution timestamp
       const executionStartTime = new Date().toISOString()
-
-      // Store execution start time in context for background notifications
       if (options?.context) {
         options.context.executionStartTime = executionStartTime
       }
 
       // Use the standalone execution utility with full logging support
-      // This works for both deployed and non-deployed workflows
       const result = await executeWorkflowWithFullLogging({
         workflowInput,
         executionId: toolCall.id, // Use tool call ID as execution ID
@@ -157,11 +172,35 @@ export class RunWorkflowTool extends BaseTool {
       // Reset execution state
       setIsExecuting(false)
 
+      const postCompletion = async (
+        status: 'success' | 'errored' | 'rejected',
+        message: string
+      ) => {
+        const body = {
+          methodId: 'run_workflow',
+          params: {
+            source: 'run_workflow',
+            status,
+            message,
+            workflowId: params.workflowId || activeWorkflowId,
+            description: params.description,
+            startedAt: executionStartTime,
+            finishedAt: new Date().toISOString(),
+          },
+          toolCallId: toolCall.id,
+          toolId: toolCall.id,
+        }
+        await fetch('/api/copilot/methods', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify(body),
+        })
+      }
+
       // Check if execution was successful
       if (result && (!('success' in result) || result.success !== false)) {
-        // Notify server of success with execution timestamp
-        await this.notify(
-          toolCall.id,
+        await postCompletion(
           'success',
           `Workflow execution completed successfully. Started at: ${executionStartTime}`
         )
@@ -187,7 +226,8 @@ export class RunWorkflowTool extends BaseTool {
         targetState === 'rejected'
           ? `Workflow execution skipped (failed dependency): ${errorMessage}`
           : `Workflow execution failed: ${errorMessage}`
-      await this.notify(toolCall.id, targetState, message)
+
+      await postCompletion(targetState, message)
 
       options?.onStateChange?.(targetState)
 
@@ -205,7 +245,24 @@ export class RunWorkflowTool extends BaseTool {
 
       // Check if failedDependency is true to notify 'rejected' instead of 'errored'
       const targetState = failedDependency === true ? 'rejected' : 'errored'
-      await this.notify(toolCall.id, targetState, `Workflow execution failed: ${errorMessage}`)
+
+      // Post completion to methods route
+      await fetch('/api/copilot/methods', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          methodId: 'run_workflow',
+          params: {
+            source: 'run_workflow',
+            status: targetState,
+            message: `Workflow execution failed: ${errorMessage}`,
+            finishedAt: new Date().toISOString(),
+          },
+          toolCallId: toolCall.id,
+          toolId: toolCall.id,
+        }),
+      })
 
       options?.onStateChange?.(targetState)
 
